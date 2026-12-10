@@ -23,11 +23,6 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pandas as pd
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
-
 from api.v1.endpoints import screening as screening_endpoint
 from src.config import Config
 from src.core.trading_calendar import build_market_phase_context
@@ -1480,6 +1475,50 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(result.routes[0]["title"], "有效消息")
         self.assertEqual(result.routes[0]["url"], "https://example.com/valid-news")
 
+    def test_hotspot_search_never_fabricates_today_for_undated_news(self) -> None:
+        """OR-COR-86bc29a1: undated news must not be labeled as today's event.
+
+        When neither the provider date nor the description carries a parseable
+        date, the route keeps date/published_at empty and marks date_unknown
+        so the UI can display "日期未知" instead of pretending the event
+        happened today.
+        """
+        search_service = MagicMock(is_available=True)
+        search_service.search_topic_news_bounded.return_value = SimpleNamespace(
+            success=True,
+            provider="SearXNG",
+            results=[
+                SimpleNamespace(
+                    title="无日期消息",
+                    snippet="这条新闻没有可解析的发布日期。",
+                    url="https://example.com/undated-news",
+                    source="ExampleNews",
+                    published_date="",
+                ),
+                SimpleNamespace(
+                    title="有日期消息",
+                    snippet="这条新闻有明确日期。",
+                    url="https://example.com/dated-news",
+                    source="ExampleNews",
+                    published_date="2026-08-01",
+                ),
+            ],
+        )
+
+        with patch("src.services.screening_service._get_dsa_search_service", return_value=search_service):
+            result = screening_service._build_hotspot_event_routes_from_search("钼")
+
+        self.assertEqual(result.status, "available")
+        self.assertEqual(len(result.routes), 2)
+        undated, dated = result.routes[0], result.routes[1]
+        # Undated route: date fields empty, date_unknown=True
+        self.assertEqual(undated["date"], "")
+        self.assertEqual(undated["published_at"], "")
+        self.assertTrue(undated["date_unknown"])
+        # Dated route: normal date, date_unknown=False
+        self.assertEqual(dated["date"], "2026-08-01")
+        self.assertFalse(dated["date_unknown"])
+
     def test_hotspot_search_does_not_pollute_or_refresh_shared_detail_cache(self) -> None:
         config = Config(screening_enabled=True, bocha_api_keys=["test-key"])
         provider = screening_service.DsaEastMoneyHotspotProvider()
@@ -1573,7 +1612,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with (
                 patch.dict(os.environ, {"SCREENING_DATA_DIR": str(Path(tmpdir) / "screening")}, clear=False),
-                patch.dict(sys.modules, {"litellm": SimpleNamespace(completion=completion)}, clear=False),
+                patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion),
                 patch("src.services.screening_service._get_screening_status_snapshot", return_value=({}, True, {})),
                 patch("src.services.screening_service._resolve_hotspot_provider", return_value=("akshare", provider)),
                 patch("src.services.screening_service.screening_hotspot", new=SimpleNamespace()),
@@ -2985,8 +3024,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
-            patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "litellm"}, clear=False),
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
             from src.llm.transport import reset_transport_cache
@@ -2998,7 +3036,6 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
 
         self.assertEqual(payload["candidate_count"], 0)
         self.assertEqual(completion_calls[0]["extra_headers"], {"x-tenant": "dsa"})
-        self.assertIs(fake_litellm.completion, completion_impl)
 
     def test_screen_bridges_legacy_openai_fields_into_screening_runtime_env(self) -> None:
         config = Config(
@@ -3014,6 +3051,13 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
             captured["context"] = kwargs.get("context")
             return {"candidates": []}
 
+        from_env = ScreeningPipelineConfig.from_env
+
+        def observe_environment(**kwargs):
+            self.assertEqual(screening_service.os.environ["OPENAI_API_KEY"], "outer-openai-key")
+            self.assertEqual(screening_service.os.environ["OPENAI_BASE_URL"], "https://outer-openai.example/v1")
+            return from_env(**kwargs)
+
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
@@ -3025,6 +3069,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
                 },
                 clear=False,
             ),
+            patch.object(ScreeningPipelineConfig, "from_env", side_effect=observe_environment),
             _patch_screening_core(fake_module),
         ):
             payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
@@ -3082,8 +3127,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
-            patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "litellm"}, clear=False),
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
             from src.llm.transport import reset_transport_cache
@@ -3099,7 +3143,6 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
             completion_calls[0]["api_base"],
             "https://openai-compatible.example/v1",
         )
-        self.assertIs(fake_litellm.completion, completion_impl)
 
     def test_screen_bridges_openai_channel_base_url_and_headers(self) -> None:
         config = Config(
@@ -3150,8 +3193,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
-            patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "litellm"}, clear=False),
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
             from src.llm.transport import reset_transport_cache
@@ -3234,8 +3276,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         fake_module = _make_screening_core(screen=MagicMock(side_effect=screen_impl))
 
         with (
-            patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "litellm"}, clear=False),
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
             from src.llm.transport import reset_transport_cache
@@ -3259,7 +3300,6 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         )
         self.assertEqual(primary_call["api_base"], "https://primary.openai.example/v1")
         self.assertEqual(fallback_call["api_base"], "https://fallback.openai.example/v1")
-        self.assertIs(fake_litellm.completion, completion_impl)
 
     def test_screen_handles_concurrent_requests_without_litellm_header_cross_pollution(self) -> None:
         config_a = Config(
@@ -3327,8 +3367,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
             self._screen(config, market="cn", strategy="dual_low", max_results=5, mock_enrichment=False)
 
         with (
-            patch.dict(os.environ, {"LLM_TRANSPORT_MODE": "litellm"}, clear=False),
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
+            patch("src.llm.transport.NativeUnifiedTransport.completion", side_effect=completion_impl),
             _patch_screening_core(fake_module),
         ):
             from src.llm.transport import reset_transport_cache

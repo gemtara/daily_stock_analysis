@@ -51,6 +51,8 @@ def test_windows_backend_build_script_collects_builtin_screening_engine() -> Non
     assert "packagedScreeningStrategyCount" in script
     assert "DSA_PACKAGED_IMPORT_PROBE" in main_py
     assert "importlib.import_module(_packaged_import_probe)" in main_py
+    for excluded_mod in ("litellm", "openai", "orjson"):
+        assert f"'--exclude-module', '{excluded_mod}'" in script
 
 
 def test_macos_backend_build_script_collects_builtin_screening_engine() -> None:
@@ -73,6 +75,8 @@ def test_macos_backend_build_script_collects_builtin_screening_engine() -> None:
     assert "packaged_screening_strategy_count" in script
     assert "DSA_PACKAGED_IMPORT_PROBE" in main_py
     assert "importlib.import_module(_packaged_import_probe)" in main_py
+    for excluded_mod in ("litellm", "openai", "orjson"):
+        assert f'"--exclude-module" "{excluded_mod}"' in script
 
 
 @pytest.mark.parametrize("filename", ["build-backend.ps1", "build-backend-macos.sh"])
@@ -83,10 +87,10 @@ def test_backend_build_collects_and_probes_miniracer(filename: str) -> None:
     assert "MiniRacer().eval('1 + 1')" in script
     # The frozen executable must probe the runtime, not the source interpreter.
     if filename.endswith(".ps1"):
-        assert "'orjson', 'py_mini_racer'" in script
+        assert "'futu', 'py_mini_racer'" in script
         assert "-WindowStyle Hidden" in script
     else:
-        assert "futu orjson py_mini_racer; do" in script
+        assert "futu py_mini_racer; do" in script
 
 
 @pytest.mark.parametrize("filename", ["build-backend.ps1", "build-backend-macos.sh"])
@@ -263,7 +267,7 @@ def _write_fake_macos_signature_tools(fake_bin: Path, sign_log: Path) -> None:
     file_tool.write_text(
         """#!/usr/bin/env bash
 case "$(basename "${@: -1}")" in
-  *.bin|*.dylib|*.so|Python|stock_analysis)
+  *.bin|*.dylib|*.so|Python|stock_analysis|"Daily Stock Analysis")
     printf 'Mach-O 64-bit executable arm64\\n'
     ;;
   *)
@@ -328,6 +332,13 @@ case "$1" in
     fi
     ;;
   --force)
+    if [[ "${candidate}" == */Contents/MacOS/* ]]; then
+      app_contents="$(dirname "$(dirname "${candidate}")")"
+      if [[ -d "${app_contents}/Frameworks/Electron Framework.framework" ]] && [[ ! -f "${app_contents}/Frameworks/Electron Framework.framework/_CodeSignature/.signed" ]]; then
+        printf '%s: code object is not signed at all\\nIn subcomponent: %s/Frameworks/Electron Framework.framework\\n' "${candidate}" "${app_contents}" >&2
+        exit 1
+      fi
+    fi
     if [[ -d "${candidate}" ]] && [[ "${candidate}" == *.framework ]] && [[ ! -e "${candidate}/Versions/Current" ]] && [[ ! -f "${candidate}/Resources/Info.plist" ]] && [[ ! -f "${candidate}/Info.plist" ]]; then
       printf 'bundle format unrecognized, invalid, or unsuitable\\n' >&2
       exit 1
@@ -379,6 +390,11 @@ def test_macos_signature_audit_normalizes_unsigned_and_invalid_inside_out(
     backend_bin = app_dir / "Contents" / "Resources" / "backend" / "stock_analysis" / "stock_analysis"
     backend_bin.write_text("unsigned", encoding="utf-8")
 
+    macos_dir = app_dir / "Contents" / "MacOS"
+    macos_dir.mkdir(parents=True)
+    app_main_bin = macos_dir / "Daily Stock Analysis"
+    app_main_bin.write_text("unsigned", encoding="utf-8")
+
     script_path = _bash_path(REPO_ROOT / "scripts" / "macos-signature-audit.sh")
     app_arg = _bash_path(app_dir)
     fake_bin_arg = _bash_path(fake_bin)
@@ -400,22 +416,24 @@ def test_macos_signature_audit_normalizes_unsigned_and_invalid_inside_out(
 
     normalize_res = _run_audit("normalize", app_arg)
     assert normalize_res.returncode == 0, normalize_res.stderr
-    assert "resigned=6" in normalize_res.stdout
+    assert "resigned=7" in normalize_res.stdout
 
     signed_order = [line.strip() for line in sign_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(signed_order) == 6
+    assert len(signed_order) == 7
     assert _bash_path(partial_py_fw) not in signed_order
     assert not any(entry.endswith("valid.dylib") for entry in signed_order)
     assert any(entry.endswith("devid.dylib") for entry in signed_order)
     assert signed_order[-1].endswith("Daily Stock Analysis.app")
     assert signed_order.index(_bash_path(broken_dylib)) < signed_order.index(_bash_path(fw_dir))
     assert signed_order.index(_bash_path(devid_dylib)) < signed_order.index(_bash_path(fw_dir))
+    assert signed_order.index(_bash_path(fw_dir)) < signed_order.index(_bash_path(app_main_bin))
+    assert signed_order.index(_bash_path(app_main_bin)) < signed_order.index(_bash_path(app_dir))
     assert signed_order.index(_bash_path(py_bin)) < signed_order.index(_bash_path(app_dir))
     assert signed_order.index(_bash_path(backend_bin)) < signed_order.index(_bash_path(app_dir))
 
     check_res = _run_audit("check", app_arg)
     assert check_res.returncode == 0, check_res.stderr
-    assert "checked=7, signed=7, resigned=0" in check_res.stdout
+    assert "checked=8, signed=8, resigned=0" in check_res.stdout
 
 
 def test_macos_signature_audit_rejects_unsigned_and_invalid_in_check_mode(
@@ -471,6 +489,29 @@ def test_macos_signature_audit_rejects_unsigned_and_invalid_in_check_mode(
     assert not sign_log.exists()
 
 
+@pytest.mark.parametrize("statuses", [(0, 0), (1, 0), (1, 1)])
+def test_macos_backend_dependency_install_retries_without_pip_cache(statuses: tuple[int, int]) -> None:
+    script = _read_text(REPO_ROOT / "scripts" / "build-backend-macos.sh")
+    install = script.split('log "Installing backend dependencies..."\n', 1)[1].split('\nlog ', 1)[0]
+    initial, retry = statuses
+    result = subprocess.run(
+        ["bash", "-ec",
+         'ROOT_DIR="$PWD"\nPYTHON_BIN=fake_python\n'
+         'log() { echo "$*" >&2; }\n'
+         'fake_python() {\n'
+         '  printf "%s\\0" "$@"\n'
+         f'  case " $* " in *" --no-cache-dir "*) return {retry} ;; esac\n'
+         f'  return {initial}\n'
+         '}\n' + install],
+        cwd=REPO_ROOT, capture_output=True,
+    )
+    requirements = f"{_bash_path(REPO_ROOT)}/requirements.txt"
+    first_attempt = ["-m", "pip", "install", "-r", requirements]
+    retry_attempt = ["-m", "pip", "install", "--no-cache-dir", "-r", requirements]
+    assert result.stdout.decode().split("\0")[:-1] == first_attempt + (retry_attempt if initial else [])
+    assert result.returncode == (retry if initial else initial)
+
+
 def test_macos_pyinstaller_command_preserves_real_bash_argv() -> None:
     """Execute array construction: bash -n misses full-width parentheses."""
     script = _read_text(REPO_ROOT / "scripts" / "build-backend-macos.sh")
@@ -489,3 +530,5 @@ def test_macos_pyinstaller_command_preserves_real_bash_argv() -> None:
     assert not any("（" in arg or "）" in arg for arg in argv)
     data_paths = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--add-data"]
     assert "src/services/screening/strategies:src/services/screening/strategies" in data_paths
+    excluded_modules = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--exclude-module"]
+    assert {"litellm", "openai", "orjson"} <= set(excluded_modules)
